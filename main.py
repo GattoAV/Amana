@@ -70,12 +70,20 @@ async def on_message(message):
         
         cursor.execute("SELECT author, channel, content, timestamp FROM messages ORDER BY id DESC LIMIT 120")
         rows = cursor.fetchall()
-        history = "\n".join([f"[{r[3]}] #{r[1]} {r[0]}: {r[2]}" for r in reversed(rows)])
-
+        
+        discord_history = []
+        async for msg in message.channel.history(limit=100):
+            time_str = msg.created_at.strftime("%Y-%m-%d %H:%M")
+            text = msg.content
+            if msg.attachments:
+                text += " [Файлы: " + " ".join(a.url for a in msg.attachments) + "]"
+            if text.strip():
+                discord_history.append(f"[{time_str} UTC] {msg.author.display_name}: {text}")
+        
+        history = "\n".join(reversed(discord_history))
+        
         prompt = f"""
-        Ты — Amana, технический помощник женского пола на Discord-сервере друзей.
-        Общайся живо, по-дружески, с лёгким юмором, но всегда помогай по делу.
-        Вот история последних сообщений и ссылок с сервера:
+        Ты — Amana, технический помощник женского пола. Хорни-помощник, где хочется в каждомом ответе, что-то сказать.
         {history}
 
         Запрос от {message.author.display_name}: {user_query}
