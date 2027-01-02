@@ -16,11 +16,15 @@ ai_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 # Настройка прав (Intents) Discord
 intents = discord.Intents.default()
 intents.message_content = True
-bot = discord.Client(intents=intents)
+bot = discord.Client(intents=intents, max_messages=250)
 
 # Настройка прав (Intents) Discord
 conn = sqlite3.connect("amana_memory.db")
 cursor = conn.cursor()
+
+cursor.execute("PRAGMA journal_mode=WAL;")
+cursor.execute("PRAGMA synchronous=NORMAL;")
+
 cursor.execute("""
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,7 +149,6 @@ async def on_message(message: discord.Message):
                 )
             """)
             conn.commit()
-            cursor.execute("VACUUM")
 
     # Проверяем, обратились ли к боту
     is_called = (
@@ -192,20 +195,24 @@ async def on_message(message: discord.Message):
         ref_text = ref_msg.content[:250] + ("..." if len(ref_msg.content) > 250 else "")
         reply_context = f"\n[В ответ на сообщение от {ref_msg.author.display_name}: «{ref_text}»]"
 
-    # Собираем историю последних 18 сообщений (оптимально по токенам)
+    # Мгновенно берем историю из памяти (кэша) без лишних запросов к Discord API
+    cached_msgs = [m for m in bot.cached_messages if m.channel.id == message.channel.id][-18:]
+    if len(cached_msgs) < 5:
+        cached_msgs = [m async for m in message.channel.history(limit=18)]
+        cached_msgs.reverse()
+
     discord_history = []
-    async for msg in message.channel.history(limit=18):
+    for msg in cached_msgs:
         time_str = msg.created_at.strftime("%H:%M")
-        # Убрали лишние слова, оставили только суть для экономии токенов
         author_tag = f"{msg.author.display_name}({msg.author.name})"
-        # Обрезаем старые длинные сообщения до 350 символов
         text = msg.content[:350] + ("..." if len(msg.content) > 350 else "")
         if msg.attachments:
             text += " [файл]"
         if text.strip():
             discord_history.append(f"[{time_str}] {author_tag}: {text}")
 
-    history_text = "\n".join(reversed(discord_history))
+    history_text = "\n".join(discord_history)
+
     sender_info = f"{message.author.display_name} (@{message.author.name} | ID:{message.author.id})"
     
     # ---> ВОТ ЗДЕСЬ УКАЗЫВАЕТСЯ ВРЕМЯ (МСК) <---
