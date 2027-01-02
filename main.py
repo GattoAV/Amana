@@ -111,8 +111,8 @@ def split_message(text: str, limit: int = 1850) -> list[str]:
 
 @bot.event
 async def on_ready():
+    await bot.change_presence(activity=discord.Game(name="Project Zomboid | зови: Амана"))
     print(f"✅ Amana ({bot.user}) успешно запущена в облаке!")
-
 @bot.event
 async def on_message(message: discord.Message):
     global last_random_reply_time
@@ -159,6 +159,13 @@ async def on_message(message: discord.Message):
     is_random_trigger = False
 
     if not is_called:
+        # Бесплатная реакция эмодзи (20% шанс), если упомянули любимые игры
+        if any(word in message.content.lower() for word in ["warframe", "варфрейм", "зомбоид", "zomboid"]) and random.random() < 0.2:
+            try:
+                await message.add_reaction("👀")
+            except Exception:
+                pass
+
         # Если бота не звали: проверяем длину > 15 символов, таймер 15 минут и шанс 5%
         if (
             len(message.content) > 15
@@ -178,8 +185,12 @@ async def on_message(message: discord.Message):
         user_cooldowns[message.author.id] = now
     # Очищаем текст запроса от тега бота
     user_query = re.sub(r"<@!?\d+>", "", message.content).strip()
-    if not user_query and not message.attachments:
-        user_query = "Привет! Ты меня звал?"
+    # Если пользователь ответил (Reply) на другое сообщение — добавляем его в контекст
+    reply_context = ""
+    if message.reference and isinstance(message.reference.resolved, discord.Message):
+        ref_msg = message.reference.resolved
+        ref_text = ref_msg.content[:250] + ("..." if len(ref_msg.content) > 250 else "")
+        reply_context = f"\n[В ответ на сообщение от {ref_msg.author.display_name}: «{ref_text}»]"
 
     # Собираем историю последних 18 сообщений (оптимально по токенам)
     discord_history = []
@@ -207,7 +218,7 @@ async def on_message(message: discord.Message):
             f"коротко и в тему прокомментировав сообщение от {sender_info}: {user_query}"
         )
     else:
-        action_note = f"Запрос от {sender_info}: {user_query}"
+      action_note = f"Запрос от {sender_info}: {user_query}{reply_context}"
 
     contents = [
         f"Текущее время (МСК): {msk_time}\n"
