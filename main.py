@@ -154,7 +154,7 @@ async def on_message(message: discord.Message):
     is_called = (
         bot.user.mentioned_in(message)
         or any(role.name.lower() == "amana" for role in message.role_mentions)
-        or "амана" in message.content.lower()
+        or any(name in message.content.lower() for name in ["амана", "amana", "Амана", "Amana"])
         or isinstance(message.channel, discord.DMChannel)
     )
 
