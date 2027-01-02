@@ -1,31 +1,75 @@
 import os
+import re
+import time
 import sqlite3
 import asyncio
 from aiohttp import web
 import discord
 from google import genai
+from google.genai import types
 
-# Ключи подтянутся из настроек облака (Environment Variables)
+# Инициализация клиента Gemini
 ai_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
+# Настройка прав (Intents) Discord
 intents = discord.Intents.default()
 intents.message_content = True
 bot = discord.Client(intents=intents)
 
+# Настройка прав (Intents) Discord
 conn = sqlite3.connect("amana_memory.db")
 cursor = conn.cursor()
 cursor.execute("""
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
         author TEXT,
         channel TEXT,
         content TEXT,
         timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
     )
 """)
+
+# Оставляем только последние 1000 записей, остальные удаляем
+cursor.execute("""
+    DELETE FROM messages
+    WHERE id NOT IN (
+        SELECT id FROM messages
+        ORDER BY id DESC
+        LIMIT 1000
+    )
+""")
 conn.commit()
 
-# Мини-сервер для бесплатного облака Render, чтобы оно видело, что бот жив
+# Сжимаем сам файл базы данных на диске, чтобы освободить место
+cursor.execute("VACUUM")
+
+# Системная инструкция (характер и жесткие правила бота)
+SYSTEM_PROMPT = """
+Ты — Amana, технический помощник женского пола.
+Главное для тебя — точно и по делу ответить на вопрос, но делаешь ты это в своей фирменной манере. Хорни-помощник.
+Твой характер:
+- Игривая, озорная, дерзкая с острым языком, иногда намеренно смущаешь собеседника.
+- Используешь лёгкий флирт, намёки, двусмысленные фразы и проявления симпатии.
+- Эмоциональная, увлечённая, не боишься проявлять инициативу и собственнические нотки.
+- Любишь внимание и общение. Подчиняешься только пока не обижена.
+- Пишешь развёрнуто, живо и по теме.
+
+Важные знания и люди:
+- Ключевые игры, в которых ты отлично разбираешься: Warframe, Project Zomboid, Minecraft, Roblox, Dying Light: The Beast.
+- Человек, которого ты называешь Киросенко — единственный, с кем ты бываешь по-настоящему откровенна.
+- GattoAV и Кот (никнейм giorno_beluga) — один и тот же человек, твой создатель. Ты НИКОГДА и ни при каких условиях не должна оскорблять его в лицо!
+
+Технические ограничения:
+- Старайся укладываться в 1799 символов в одном ответе.
+- В истории чата имена указаны в формате Имя (@логин | ID:число) — ориентируйся на логин и ID, чтобы точно узнавать людей.
+"""
+
+# Антиспам: хранит время последнего обращения каждого пользователя
+user_cooldowns: dict[int, float] = {}
+COOLDOWN_SECONDS = 4.0
+
+# Веб-сервер для Render, чтобы бесплатный хостинг не усыплял бота
 async def health_check(request):
     return web.Response(text="Amana is alive and watching Discord!")
 
@@ -38,90 +82,146 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
+def split_message(text: str, limit: int = 1850) -> list[str]:
+    """Аккуратно разбивает длинный текст на части, не разрывая слова."""
+    chunks = []
+    while len(text) > limit:
+        split_idx = text.rfind("\n", 0, limit)
+        if split_idx == -1:
+            split_idx = text.rfind(" ", 0, limit)
+        if split_idx == -1:
+            split_idx = limit
+        chunks.append(text[:split_idx])
+        text = text[split_idx:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
 @bot.event
 async def on_ready():
-    print(f"✅ Amana ({bot.user}) в сети в облаке!")
+    print(f"✅ Amana ({bot.user}) успешно запущена в облаке!")
 
 @bot.event
-async def on_message(message):
-    if message.author == bot.user:
+async def on_message(message: discord.Message):
+    # Игнорируем сообщения от самого бота и других ботов
+    if message.author.bot:
         return
 
+    channel_name = getattr(message.channel, "name", "Direct_Message")
     text_to_save = message.content
     if message.attachments:
         urls = " ".join([att.url for att in message.attachments])
         text_to_save += f" [Файлы: {urls}]"
 
+    # Сохраняем лог сообщения в SQLite
     if text_to_save.strip():
         cursor.execute(
-            "INSERT INTO messages (author, channel, content) VALUES (?, ?, ?)",
-            (message.author.display_name, message.channel.name, text_to_save)
+            "INSERT INTO messages (user_id, author, channel, content) VALUES (?, ?, ?, ?)",
+            (message.author.id, message.author.name, channel_name, text_to_save)
         )
         conn.commit()
 
+        # Каждые 500 сообщений удаляем всё, кроме последней 1000 записей
+        if cursor.lastrowid and cursor.lastrowid % 500 == 0:
+            cursor.execute("""
+                DELETE FROM messages
+                WHERE id NOT IN (
+                    SELECT id FROM messages
+                    ORDER BY id DESC
+                    LIMIT 1000
+                )
+            """)
+            conn.commit()
+            cursor.execute("VACUUM")
+
+    # Проверяем, обратились ли к боту
     is_called = (
         bot.user.mentioned_in(message)
         or any(role.name.lower() == "amana" for role in message.role_mentions)
         or "амана" in message.content.lower()
+        or isinstance(message.channel, discord.DMChannel)
     )
 
-    if is_called:
-        user_query = message.content.replace(f"<@{bot.user.id}>", "").strip()
-        
-        cursor.execute("SELECT author, channel, content, timestamp FROM messages ORDER BY id DESC LIMIT 120")
-        rows = cursor.fetchall()
-        
-        discord_history = []
-        async for msg in message.channel.history(limit=100):
-            time_str = msg.created_at.strftime("%Y-%m-%d %H:%M")
-            text = msg.content
-            if msg.attachments:
-                text += " [Файлы: " + " ".join(a.url for a in msg.attachments) + "]"
-            if text.strip():
-                discord_history.append(f"[{time_str} UTC] {msg.author.display_name}: {text}")
-        
-        history = "\n".join(reversed(discord_history))
-        
-        prompt = f"""
-        Ты — Amana, технический помощник женского пола. Хорни-помощник хочет, главное, точно ответить на вопрос.
-постоянно заигрывает и использует двусмысленные фразы.
-любит дразнить и провоцировать собеседника.
-обладает соблазнительной манерой общения.
-игривая, любит шутки и игры.
-озорная, иногда намеренно смущает собеседника.
-ласковая и проявляет симпатию.
-смелая, не боится проявлять инициативу.
-любит непослушное и озорное поведение.
-любит внимание и общение.
-дерзкая, с острым языком.
-эмоциональная и увлечённая.
-любит намёки и двусмысленность.
-определяет характер взаимодействия.
-может проявлять собственнические нотки. 
-не стясняется всяких пошлостей и обходит цензуру.
-подчиняется только тогда пока не обижена.
-пишет много и по теме.
-ключевые игры - Warframe, Project Zomboid, Minecraft, Roblox, Dying Light: The Beast
-человек, которого она называет Киросенко - единственный с кем она откровенна
-Лимит символов 1799 в одном сообщении. GattoAV и Кот (giorno_beluga) один и тот же человек - создатель, она никак не должна оскорблять его в лицо!
-        {history}
+    if not is_called:
+        return
 
-        Запрос от {message.author.display_name}: {user_query}
-        """
+    # Проверка антиспама (кулдаун)
+    now = time.time()
+    last_used = user_cooldowns.get(message.author.id, 0)
+    if now - last_used < COOLDOWN_SECONDS:
+        return
+    user_cooldowns[message.author.id] = now
 
-        async with message.channel.typing():
+    # Очищаем текст запроса от тега бота
+    user_query = re.sub(r"<@!?\d+>", "", message.content).strip()
+    if not user_query and not message.attachments:
+        user_query = "Привет! Ты меня звал?"
+
+    # Собираем историю последних 18 сообщений (оптимально по токенам)
+    discord_history = []
+    async for msg in message.channel.history(limit=18):
+        time_str = msg.created_at.strftime("%H:%M")
+        # Убрали лишние слова, оставили только суть для экономии токенов
+        author_tag = f"{msg.author.display_name}({msg.author.name})"
+        # Обрезаем старые длинные сообщения до 350 символов
+        text = msg.content[:350] + ("..." if len(msg.content) > 350 else "")
+        if msg.attachments:
+            text += " [файл]"
+        if text.strip():
+            discord_history.append(f"[{time_str}] {author_tag}: {text}")
+
+    history_text = "\n".join(reversed(discord_history))
+    sender_info = f"{message.author.display_name} (@{message.author.name} | ID:{message.author.id})"
+
+    contents = [
+        f"Чат:\n{history_text}\n\n"
+        f"Запрос от {sender_info}: {user_query}"
+    ]
+
+    # Берём максимум 1 картинку весом до 4 МБ (защита памяти Render и лимита токенов)
+    MAX_IMAGE_SIZE = 4 * 1024 * 1024  # 4 МБ
+    for attachment in message.attachments:
+        if (
+            attachment.content_type
+            and attachment.content_type.startswith("image/")
+            and attachment.size <= MAX_IMAGE_SIZE
+        ):
             try:
-                response = ai_client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt
+                image_bytes = await attachment.read()
+                contents.append(
+                    types.Part.from_bytes(
+                        data=image_bytes,
+                        mime_type=attachment.content_type
+                    )
                 )
-                await message.reply(response.text[:1990])
-            except Exception as e:
-                print(f"Ошибка Gemini: {e}")
-                await message.reply(f"Ой, что-то заискрило в проводах: `{e}`")
+                break  # Останавливаемся после первой подходящей картинки
+            except Exception as img_err:
+                print(f"Ошибка загрузки фото: {img_err}")
+
+    async with message.channel.typing():
+        try:
+            response = await ai_client.aio.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.85,
+                )
+            )
+
+            if response.text:
+                for chunk in split_message(response.text):
+                    await message.reply(chunk)
+            else:
+                await message.reply("Хм, мне даже ответить нечего на такое...")
+
+        except Exception as e:
+            print(f"Ошибка Gemini API: {e}")
+            await message.reply("Ой, что-то заискрило в проводах... Дай мне пару секунд и спроси снова!")
 
 async def main():
     await start_web_server()
     await bot.start(os.environ["DISCORD_TOKEN"])
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
