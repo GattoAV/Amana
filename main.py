@@ -272,7 +272,7 @@ async def on_message(message: discord.Message):
 
         except Exception as e:
             print(f"Ошибка Gemini API: {e}")
-            await message.reply("Ой, что-то заискрило в проводах... Дай мне пару секунд и спроси снова!")
+            await message.reply("Ой, Амана подавилась . . . Дай пару секунд!")
 
 async def main():
     await start_web_server()
