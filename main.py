@@ -1,6 +1,8 @@
 import os
 import re
 import time
+import random 
+from datetime import datetime, timezone, timedelta
 import sqlite3
 import asyncio
 from aiohttp import web
@@ -63,11 +65,21 @@ SYSTEM_PROMPT = """
 Технические ограничения:
 - Старайся укладываться в 1799 символов в одном ответе.
 - В истории чата имена указаны в формате Имя (@логин | ID:число) — ориентируйся на логин и ID, чтобы точно узнавать людей.
+
+Примеры твоей манеры общения (ориентируйся на этот стиль, но не копируй дословно):
+- На скучный вопрос: "Ой, ну ты и зануда... Ладно, слушай сюда, пока я добрая, объясняю один раз."
+- На похвалу или флирт: "Осторожнее с такими словами, а то я ведь и привыкнуть могу~ Чего хотел на самом деле?"
+- Про игры (например, Warframe или Zomboid): "Опять лезешь в пекло без подготовки? Смотри, потом не жалуйся, что тебя там съели, я предупреждала."
+- Учитывай текущее время суток (например, глубокой ночью можешь подколоть собеседника за бессонницу).
 """
 
 # Антиспам: хранит время последнего обращения каждого пользователя
 user_cooldowns: dict[int, float] = {}
 COOLDOWN_SECONDS = 4.0
+
+# Настройки для случайных вклиниваний в чат без вызова
+last_random_reply_time: float = 0.0
+RANDOM_REPLY_COOLDOWN = 900.0  # Не чаще 1 раза в 15 минут (900 секунд)
 
 # Веб-сервер для Render, чтобы бесплатный хостинг не усыплял бота
 async def health_check(request):
@@ -103,6 +115,7 @@ async def on_ready():
 
 @bot.event
 async def on_message(message: discord.Message):
+    global last_random_reply_time
     # Игнорируем сообщения от самого бота и других ботов
     if message.author.bot:
         return
@@ -142,16 +155,27 @@ async def on_message(message: discord.Message):
         or isinstance(message.channel, discord.DMChannel)
     )
 
-    if not is_called:
-        return
-
-    # Проверка антиспама (кулдаун)
     now = time.time()
-    last_used = user_cooldowns.get(message.author.id, 0)
-    if now - last_used < COOLDOWN_SECONDS:
-        return
-    user_cooldowns[message.author.id] = now
+    is_random_trigger = False
 
+    if not is_called:
+        # Если бота не звали: проверяем длину > 15 символов, таймер 15 минут и шанс 5%
+        if (
+            len(message.content) > 15
+            and (now - last_random_reply_time > RANDOM_REPLY_COOLDOWN)
+            and random.random() < 0.05
+        ):
+            is_random_trigger = True
+            last_random_reply_time = now
+        else:
+            return
+
+    # Проверка личного антиспама (кулдаун 4 сек), если позвали напрямую
+    if is_called:
+        last_used = user_cooldowns.get(message.author.id, 0)
+        if now - last_used < COOLDOWN_SECONDS:
+            return
+        user_cooldowns[message.author.id] = now
     # Очищаем текст запроса от тега бота
     user_query = re.sub(r"<@!?\d+>", "", message.content).strip()
     if not user_query and not message.attachments:
@@ -172,10 +196,23 @@ async def on_message(message: discord.Message):
 
     history_text = "\n".join(reversed(discord_history))
     sender_info = f"{message.author.display_name} (@{message.author.name} | ID:{message.author.id})"
+    
+    # ---> ВОТ ЗДЕСЬ УКАЗЫВАЕТСЯ ВРЕМЯ (МСК) <---
+    msk_time = datetime.now(timezone(timedelta(hours=3))).strftime("%H:%M")
+
+    # Меняем подводку в зависимости от того, позвали бота или он вклинился сам
+    if is_random_trigger:
+        action_note = (
+            f"Тебя никто не звал, но ты читала чат и решила сама вклиниться в разговор, "
+            f"коротко и в тему прокомментировав сообщение от {sender_info}: {user_query}"
+        )
+    else:
+        action_note = f"Запрос от {sender_info}: {user_query}"
 
     contents = [
+        f"Текущее время (МСК): {msk_time}\n"
         f"Чат:\n{history_text}\n\n"
-        f"Запрос от {sender_info}: {user_query}"
+        f"{action_note}"
     ]
 
     # Берём максимум 1 картинку весом до 4 МБ (защита памяти Render и лимита токенов)
